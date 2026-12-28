@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "personal-finance-tracker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+  // Statyczny frontend (React build) serwowany bezpośrednio z Cloudflare CDN.
+  // Żądania do SPA nie wywołują Workera; wyłącznie /api/* i /health trafiają do kodu API.
+  "assets": {
+    "directory": "../frontend/build",
+    "not_found_handling": "single-page-application",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/health"]
+  },
+  // Baza Cloudflare D1 (SQLite). W CI/CD database_id jest wstrzykiwane automatycznie
+  // z konta Cloudflare (wrangler d1 list / create); lokalnie wrangler używa lokalnego SQLite.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "personal-finance-tracker-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

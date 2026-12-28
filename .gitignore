@@ -3,9 +3,12 @@ node_modules/
 
 # Builds / outputs
 coverage/
+.nyc_output/
 build/
 dist/
 out/
+.eslintcache
+*.tsbuildinfo
 
 # Logs
 *.log
@@ -21,6 +24,7 @@ pnpm-debug.log*
 
 # OS files
 .DS_Store
+._*
 Thumbs.db
 
 # Editor / IDE
@@ -38,3 +42,11 @@ docker-compose.override.yml
 .pnp
 .pnp.js
 *.json.bak
+
+# Cloudflare Wrangler
+.wrangler/
+.mf/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+

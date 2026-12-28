@@ -46,6 +46,52 @@ jobs:
         env:
           REACT_APP_API_URL: /api
 
+  cloudflare:
+    name: Cloudflare Worker unit + E2E (local D1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            cloudflare/package-lock.json
+            frontend/package-lock.json
+      - name: Install & test Cloudflare Worker
+        working-directory: cloudflare
+        run: |
+          npm ci
+          npm test
+      - name: Build frontend static assets
+        working-directory: frontend
+        env:
+          REACT_APP_API_URL: /api
+        run: |
+          npm ci
+          npm run build
+      - name: Run E2E against local wrangler dev + D1
+        run: |
+          set -euo pipefail
+          cat > cloudflare/.dev.vars <<'EOF'
+          JWT_SECRET=ci_jwt_secret_min_32_chars_aaaaaaaaaaaa
+          EOF
+          (cd cloudflare && WRANGLER_HIDE_BANNER=true npx wrangler d1 migrations apply personal-finance-tracker-db --local --force)
+          (cd cloudflare && WRANGLER_HIDE_BANNER=true npx wrangler dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1) &
+          WRANGLER_PID=$!
+          trap 'kill $WRANGLER_PID 2>/dev/null || true' EXIT
+
+          E2E_BASE_URL=http://127.0.0.1:8787 node --test e2e/app.test.mjs
+
+          # Verify SPA fallback & API 404 handling
+          curl -sf http://127.0.0.1:8787/ | grep -q '<div id="root">'
+          curl -sf http://127.0.0.1:8787/charts | grep -q '<div id="root">'
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/nonexistent)
+          test "$STATUS" = "404"
+      - name: Dump wrangler logs on failure
+        if: failure()
+        run: cat /tmp/wrangler.log || true
+
   e2e:
     name: End-to-end (docker-compose)
     runs-on: ubuntu-latest

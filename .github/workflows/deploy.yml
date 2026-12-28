@@ -1,22 +1,19 @@
-name: Deploy to Azure
+name: Deploy to Cloudflare
 
 on:
   push:
     branches: [master]
   workflow_dispatch:
 
-# Only one deploy at a time per branch — avoids ARM DeploymentConflict when
-# two pushes trigger overlapping base.bicep / apps.bicep runs.
 concurrency:
-  group: deploy-azure-${{ github.ref }}
+  group: deploy-cloudflare-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
-  # ── Gate: deploy only if unit tests pass ──────────────────────────────────────
+  # ── Gate: microservices unit tests ────────────────────────────────────────────
   test:
     name: Unit tests (${{ matrix.service }})
     runs-on: ubuntu-latest
@@ -36,7 +33,71 @@ jobs:
       - run: npm test
         working-directory: services/${{ matrix.service }}
 
-  # ── Gate: full stack e2e through the gateway ─────────────────────────────────
+  # ── Gate: frontend tests ──────────────────────────────────────────────────────
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm test -- --watchAll=false
+        working-directory: frontend
+        env:
+          CI: 'true'
+
+  # ── Gate: Cloudflare Worker unit + E2E (local D1) ─────────────────────────────
+  cloudflare:
+    name: Cloudflare Worker unit + E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            cloudflare/package-lock.json
+            frontend/package-lock.json
+      - name: Install & test Cloudflare Worker
+        working-directory: cloudflare
+        run: |
+          npm ci
+          npm test
+      - name: Build frontend static assets
+        working-directory: frontend
+        env:
+          REACT_APP_API_URL: /api
+        run: |
+          npm ci
+          npm run build
+      - name: Run E2E against local wrangler dev + D1
+        run: |
+          set -euo pipefail
+          cat > cloudflare/.dev.vars <<'EOF'
+          JWT_SECRET=ci_jwt_secret_min_32_chars_aaaaaaaaaaaa
+          EOF
+          (cd cloudflare && WRANGLER_HIDE_BANNER=true npx wrangler d1 migrations apply personal-finance-tracker-db --local --force)
+          (cd cloudflare && WRANGLER_HIDE_BANNER=true npx wrangler dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1) &
+          WRANGLER_PID=$!
+          trap 'kill $WRANGLER_PID 2>/dev/null || true' EXIT
+
+          E2E_BASE_URL=http://127.0.0.1:8787 node --test e2e/app.test.mjs
+
+          curl -sf http://127.0.0.1:8787/ | grep -q '<div id="root">'
+          curl -sf http://127.0.0.1:8787/charts | grep -q '<div id="root">'
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/nonexistent)
+          test "$STATUS" = "404"
+      - name: Dump wrangler logs on failure
+        if: failure()
+        run: cat /tmp/wrangler.log || true
+
+  # ── Gate: full local microservices stack E2E ──────────────────────────────────
   e2e:
     name: End-to-end (docker-compose)
     runs-on: ubuntu-latest
@@ -65,91 +126,112 @@ jobs:
         if: always()
         run: docker compose down -v
 
-  # ── Build images + deploy infra/apps to Azure ────────────────────────────────
+  # ── Build frontend, migrate D1, and deploy to Cloudflare Workers ──────────────
   deploy:
-    name: Build & deploy to Azure Container Apps
-    needs: [test, e2e]
+    name: Deploy to Cloudflare Workers + D1
+    needs: [test, frontend, cloudflare, e2e]
     runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: 'false'
+      WRANGLER_HIDE_BANNER: 'true'
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (OIDC)
-        uses: azure/login@v2
+      - uses: actions/setup-node@v4
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            frontend/package-lock.json
+            cloudflare/package-lock.json
 
-      # 1. Base infra (VNet, ACR, Postgres, Container Apps Env). Creates the ACR
-      #    we push to in the next step. Idempotent on re-runs.
-      - name: Deploy base infrastructure
-        id: base
-        run: |
-          az deployment group create \
-            --resource-group "${{ secrets.RESOURCE_GROUP }}" \
-            --name "base-${{ github.sha }}" \
-            --template-file infra/base.bicep \
-            --parameters postgresAdminPassword="${{ secrets.POSTGRES_ADMIN_PASSWORD }}" \
-            --query properties.outputs -o json > base_outputs.json
-          {
-            echo "acrLoginServer=$(jq -r .acrLoginServer.value base_outputs.json)"
-            echo "acrName=$(jq -r .acrName.value base_outputs.json)"
-            echo "environmentId=$(jq -r .environmentId.value base_outputs.json)"
-            echo "postgresHost=$(jq -r .postgresHost.value base_outputs.json)"
-            echo "postgresDbName=$(jq -r .postgresDbName.value base_outputs.json)"
-            echo "postgresAdminLogin=$(jq -r .postgresAdminLogin.value base_outputs.json)"
-          } >> "$GITHUB_OUTPUT"
-
-      # 2. Log in to ACR using its admin credentials (admin user enabled in
-      #    registry.bicep — works with a Contributor-only identity).
-      - name: Docker login to ACR
-        run: |
-          ACR_NAME="${{ steps.base.outputs.acrName }}"
-          ACR_USER=$(az acr credential show -n "$ACR_NAME" --query username -o tsv)
-          ACR_PW=$(az acr credential show -n "$ACR_NAME" --query 'passwords[0].value' -o tsv)
-          echo "$ACR_PW" | docker login "${{ steps.base.outputs.acrLoginServer }}" -u "$ACR_USER" --password-stdin
-
-      # 3. Build and push all five images, tagged with the commit SHA.
-      - name: Build and push images
+      - name: Build frontend
+        working-directory: frontend
         env:
-          ACR: ${{ steps.base.outputs.acrLoginServer }}
-          TAG: ${{ github.sha }}
+          REACT_APP_API_URL: /api
         run: |
-          set -e
-          for svc in auth categories transactions; do
-            docker build "services/$svc" -t "$ACR/$svc:$TAG" -t "$ACR/$svc:latest"
-            docker push "$ACR/$svc:$TAG"
-            docker push "$ACR/$svc:latest"
-          done
-          docker build gateway -t "$ACR/gateway:$TAG" -t "$ACR/gateway:latest"
-          docker push "$ACR/gateway:$TAG"
-          docker push "$ACR/gateway:latest"
-          docker build frontend --build-arg REACT_APP_API_URL=/api -t "$ACR/frontend:$TAG" -t "$ACR/frontend:latest"
-          docker push "$ACR/frontend:$TAG"
-          docker push "$ACR/frontend:latest"
+          npm ci
+          npm run build
 
-      # 4. Deploy the Container Apps referencing the freshly pushed images.
-      - name: Deploy container apps
-        run: |
-          az deployment group create \
-            --resource-group "${{ secrets.RESOURCE_GROUP }}" \
-            --name "apps-${{ github.sha }}" \
-            --template-file infra/apps.bicep \
-            --parameters \
-              environmentId="${{ steps.base.outputs.environmentId }}" \
-              acrLoginServer="${{ steps.base.outputs.acrLoginServer }}" \
-              acrName="${{ steps.base.outputs.acrName }}" \
-              imageTag="${{ github.sha }}" \
-              postgresHost="${{ steps.base.outputs.postgresHost }}" \
-              postgresDbName="${{ steps.base.outputs.postgresDbName }}" \
-              postgresAdminLogin="${{ steps.base.outputs.postgresAdminLogin }}" \
-              postgresAdminPassword="${{ secrets.POSTGRES_ADMIN_PASSWORD }}"
+      - name: Install Cloudflare dependencies
+        working-directory: cloudflare
+        run: npm ci
 
-      - name: Output gateway URL
+      # Idempotently provision the D1 database on first deploy (region: Eastern Europe).
+      - name: Ensure D1 database exists
+        id: d1
+        working-directory: cloudflare
         run: |
-          URL=$(az deployment group show \
-            --resource-group "${{ secrets.RESOURCE_GROUP }}" \
-            --name "apps-${{ github.sha }}" \
-            --query properties.outputs.gatewayUrl.value -o tsv)
-          echo "### Deployed 🎉" >> "$GITHUB_STEP_SUMMARY"
-          echo "Gateway: $URL" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          DB_NAME="personal-finance-tracker-db"
+          DB_ID=$(npx wrangler d1 list --json 2>/dev/null | jq -r --arg name "$DB_NAME" '.[] | select(.name == $name) | .uuid' | head -n 1)
+          if [ -z "$DB_ID" ]; then
+            npx wrangler d1 create "$DB_NAME" --location eeur
+            DB_ID=$(npx wrangler d1 list --json 2>/dev/null | jq -r --arg name "$DB_NAME" '.[] | select(.name == $name) | .uuid' | head -n 1)
+          fi
+          if [ -z "$DB_ID" ]; then
+            echo "Failed to resolve D1 database ID for $DB_NAME" >&2
+            exit 1
+          fi
+          echo "db_id=$DB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Configure D1 database_id for deployment
+        working-directory: cloudflare
+        env:
+          DB_ID: ${{ steps.d1.outputs.db_id }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "wrangler.jsonc";
+            const content = fs.readFileSync(p, "utf8");
+            const updated = content.replace(
+              /"database_id"\s*:\s*"[^"]*"/,
+              `"database_id": "${process.env.DB_ID}"`
+            );
+            if (!updated.includes(process.env.DB_ID)) {
+              throw new Error("Failed to inject database_id into wrangler.jsonc");
+            }
+            fs.writeFileSync(p, updated);
+          '
+
+      - name: Apply remote D1 migrations
+        working-directory: cloudflare
+        run: npx wrangler d1 migrations apply personal-finance-tracker-db --remote --force
+
+      - name: Deploy Worker + Static Assets
+        id: deploy
+        working-directory: cloudflare
+        run: |
+          set -euo pipefail
+          npx wrangler deploy 2>&1 | tee deploy.log
+          URL=$(grep -Eo 'https://[a-zA-Z0-9._-]+\.workers\.dev' deploy.log | head -n 1 || true)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Worker JWT_SECRET
+        working-directory: cloudflare
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$JWT_SECRET" ]; then
+            echo "JWT_SECRET secret is not set in GitHub Actions" >&2
+            exit 1
+          fi
+          printf '%s' "$JWT_SECRET" | npx wrangler secret put JWT_SECRET
+
+      - name: Smoke test & summary
+        env:
+          DEPLOYED_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DEPLOYED_URL" ]; then
+            sleep 2
+            curl -sf "$DEPLOYED_URL/health"
+            echo "### Deployed to Cloudflare Workers 🎉" >> "$GITHUB_STEP_SUMMARY"
+            echo "App URL: $DEPLOYED_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Deployed to Cloudflare Workers 🎉" >> "$GITHUB_STEP_SUMMARY"
+            echo "Check the Cloudflare Dashboard for your active route / custom domain." >> "$GITHUB_STEP_SUMMARY"
+          fi

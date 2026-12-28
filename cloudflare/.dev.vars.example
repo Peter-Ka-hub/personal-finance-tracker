@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local `npm run dev` (wrangler dev)
+JWT_SECRET=local_dev_jwt_secret_min_32_chars_here
+
+# Optional: restrict CORS to specific origins (comma-separated).
+# Not needed when frontend is served from the same Worker (same origin /api).
+# CORS_ORIGIN=http://localhost:3000
