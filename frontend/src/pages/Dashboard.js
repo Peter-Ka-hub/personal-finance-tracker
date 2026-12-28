@@ -110,7 +110,7 @@ export default function Dashboard() {
       .map(([name, data]) => ({ name, value: data.value, color: data.color }))
       .sort((a, b) => b.value - a.value)
       .slice(0, 3);
-  }, [transactions]);
+  }, [transactions, categoriesMap]);
 
   const topIncomes = useMemo(() => {
     const incomes = transactions.filter((t) => t.type === "income");
@@ -130,7 +130,7 @@ export default function Dashboard() {
       .map(([name, data]) => ({ name, value: data.value, color: data.color }))
       .sort((a, b) => b.value - a.value)
       .slice(0, 3);
-  }, [transactions]);
+  }, [transactions, categoriesMap]);
 
   // Reset do bieżącego miesiąca
   const resetToCurrentMonth = () => {
